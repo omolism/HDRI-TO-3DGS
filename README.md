@@ -1,8 +1,17 @@
 # HDRI to 3DGS
 
-Generate 3D Gaussian Splat environments from a single HDRI panorama. Drop in an equirectangular image, get a complete 3DGS scene — no photogrammetry pipeline required.
+Two tools in one:
+1. **Views to HDRI** — Stitch 4 horizontal views (Front/Right/Back/Left) into a 360 equirectangular panorama
+2. **HDRI to 3DGS** — Convert an equirectangular panorama into a 3D Gaussian Splat world
+
+No photogrammetry pipeline required.
 
 ## How It Works
+
+### Views to HDRI
+Upload 4 images facing Front, Right, Back, and Left (each ~90° FOV). The tool maps them onto a cubemap and reprojects into a 2:1 equirectangular panorama using spherical coordinate mapping.
+
+### HDRI to 3DGS
 
 1. **Load** an equirectangular panorama in any common format (PNG, JPG, HDR, EXR)
 2. **Depth estimation** using MiDaS to predict per-pixel scene geometry
@@ -43,19 +52,15 @@ The MiDaS depth model (~1.3 GB) downloads automatically on first run.
 python hdri_to_3d.py
 ```
 
-Opens a web interface at `http://localhost:7860` where you can:
-- Drag & drop your panorama image
-- Select a quality tier
-- Watch progress as it processes
-- Download the resulting PLY file
+Opens a web interface at `http://localhost:7860` with two tabs:
+- **Views to HDRI** — Upload 4 views, stitch into a panorama, download PNG
+- **HDRI to 3DGS** — Upload a panorama, select quality, download PLY
 
-### CLI
+### CLI — HDRI to 3DGS
 
 ```bash
 python hdri_to_3d.py --cli -i input.hdr -o output.ply -q medium
 ```
-
-**Options:**
 
 | Flag | Description |
 |------|-------------|
@@ -65,17 +70,31 @@ python hdri_to_3d.py --cli -i input.hdr -o output.ply -q medium
 | `-q`, `--quality` | Quality tier: `low`, `medium`, `high`, `ultra` (default: `medium`) |
 | `--device` | Compute device: `cpu`, `cuda`, `mps` (auto-detected if omitted) |
 
+### CLI — Views to HDRI
+
+```bash
+python hdri_to_3d.py --stitch --front f.png --right r.png --back b.png --left l.png -o pano.png
+```
+
+| Flag | Description |
+|------|-------------|
+| `--stitch` | Run view stitching mode |
+| `--front`, `--right`, `--back`, `--left` | Paths to the 4 view images |
+| `-o`, `--output` | Output panorama path |
+| `--width` | Output width in pixels (default: 4096) |
+
 ### Examples
 
 ```bash
-# Generate a medium-quality splat from an HDR panorama
-python hdri_to_3d.py --cli -i my_panorama.hdr -o my_world.ply
+# Stitch 4 views into a panorama
+python hdri_to_3d.py --stitch --front f.png --right r.png --back b.png --left l.png -o pano.png
 
-# Ultra quality on GPU
-python hdri_to_3d.py --cli -i scene.exr -o scene_ultra.ply -q ultra --device cuda
+# Generate 3DGS from a panorama
+python hdri_to_3d.py --cli -i pano.png -o world.ply -q medium
 
-# Quick low-res preview
-python hdri_to_3d.py --cli -i photo.jpg -o preview.ply -q low
+# Full pipeline: stitch then convert
+python hdri_to_3d.py --stitch --front f.png --right r.png --back b.png --left l.png -o pano.png
+python hdri_to_3d.py --cli -i pano.png -o world.ply -q high
 ```
 
 ## Supported Input Formats
