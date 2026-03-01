@@ -1,25 +1,23 @@
 # HDRI to 3DGS
 
-Convert a single 360° equirectangular panorama (HDRI) into a 3D Gaussian Splat world.
-
-One image in, full spherical 3DGS out. No multi-view capture, no COLMAP, no NeRF training.
+Generate 3D Gaussian Splat environments from a single HDRI panorama. Drop in an equirectangular image, get a complete 3DGS scene — no photogrammetry pipeline required.
 
 ## How It Works
 
-1. Load a 360° equirectangular panorama (PNG, JPG, HDR, or EXR)
-2. Estimate depth using MiDaS monocular depth
-3. Spherical projection maps each pixel + depth to a 3D point
-4. Each point becomes a Gaussian splat with depth-scaled radius
-5. Export to standard PLY compatible with any 3DGS viewer (Unity, etc.)
+1. **Load** an equirectangular panorama in any common format (PNG, JPG, HDR, EXR)
+2. **Depth estimation** using MiDaS to predict per-pixel scene geometry
+3. **Unproject to 3D** by converting spherical coordinates + depth into world-space points
+4. **Build Gaussians** with color sampled from the panorama and size scaled by distance
+5. **Export PLY** in standard 3DGS format, ready for real-time viewers
 
-## Quality Tiers
+## Output Density
 
-| Tier   | Splats | Best For              |
-|--------|--------|-----------------------|
-| Low    | 500K   | Quick preview         |
-| Medium | 2M     | Balanced (recommended)|
-| High   | 4.7M   | Detailed output       |
-| Ultra  | 8.4M   | Maximum quality       |
+| Preset | Gaussian Count | Use Case                |
+|--------|----------------|-------------------------|
+| Low    | ~500K          | Fast iteration          |
+| Medium | ~2M            | General use (default)   |
+| High   | ~4.7M          | Production scenes       |
+| Ultra  | ~8.4M          | Maximum fidelity        |
 
 ## Installation
 
