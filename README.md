@@ -88,9 +88,9 @@ python hdri_to_3d.py --cli -i photo.jpg -o preview.ply -q low
 
 Input should be a 2:1 aspect ratio equirectangular projection for best results.
 
-## Based On
+## Acknowledgements
 
-Built on top of [Apple's SHARP](https://github.com/apple/ml-sharp) (Sharp Monocular View Synthesis).
+Inspired by [Apple's SHARP](https://github.com/apple/ml-sharp) for single-image 3DGS generation. Depth estimation powered by [MiDaS](https://github.com/isl-org/MiDaS).
 
 ## License
 
