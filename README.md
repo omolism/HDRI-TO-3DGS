@@ -1,93 +1,96 @@
-# Sharp Monocular View Synthesis in Less Than a Second
+# HDRI to 3DGS
 
-[![Project Page](https://img.shields.io/badge/Project-Page-green)](https://apple.github.io/ml-sharp/)
-[![arXiv](https://img.shields.io/badge/arXiv-2512.10685-b31b1b.svg)](https://arxiv.org/abs/2512.10685)
+Convert a single 360° equirectangular panorama (HDRI) into a 3D Gaussian Splat world.
 
-This software project accompanies the research paper: _Sharp Monocular View Synthesis in Less Than a Second_
-by _Lars Mescheder, Wei Dong, Shiwei Li, Xuyang Bai, Marcel Santos, Peiyun Hu, Bruno Lecouat, Mingmin Zhen, Amaël Delaunoy,
-Tian Fang, Yanghai Tsin, Stephan Richter and Vladlen Koltun_.
+One image in, full spherical 3DGS out. No multi-view capture, no COLMAP, no NeRF training.
 
-![](data/teaser.jpg)
+## How It Works
 
-We present SHARP, an approach to photorealistic view synthesis from a single image. Given a single photograph, SHARP regresses the parameters of a 3D Gaussian representation of the depicted scene. This is done in less than a second on a standard GPU via a single feedforward pass through a neural network. The 3D Gaussian representation produced by SHARP can then be rendered in real time, yielding high-resolution photorealistic images for nearby views. The representation is metric, with absolute scale, supporting metric camera movements. Experimental results demonstrate that SHARP delivers robust zero-shot generalization across datasets. It sets a new state of the art on multiple datasets, reducing LPIPS by 25–34% and DISTS by 21–43% versus the best prior model, while lowering the synthesis time by three orders of magnitude.
+1. Load a 360° equirectangular panorama (PNG, JPG, HDR, or EXR)
+2. Estimate depth using MiDaS monocular depth
+3. Spherical projection maps each pixel + depth to a 3D point
+4. Each point becomes a Gaussian splat with depth-scaled radius
+5. Export to standard PLY compatible with any 3DGS viewer (Unity, etc.)
 
-## Getting started
+## Quality Tiers
 
-We recommend to first create a python environment:
+| Tier   | Splats | Best For              |
+|--------|--------|-----------------------|
+| Low    | 500K   | Quick preview         |
+| Medium | 2M     | Balanced (recommended)|
+| High   | 4.7M   | Detailed output       |
+| Ultra  | 8.4M   | Maximum quality       |
 
-```
-conda create -n sharp python=3.13
-```
+## Installation
 
-Afterwards, you can install the project using
+```bash
+# Clone the repo
+git clone https://github.com/omolism/HDRI-TO-3DGS.git
+cd HDRI-TO-3DGS
 
-```
+# Create environment and install dependencies
+conda create -n hdri-to-3dgs python=3.13
+conda activate hdri-to-3dgs
 pip install -r requirements.txt
+pip install gradio
 ```
 
-To test the installation, run
+The MiDaS depth model (~1.3 GB) downloads automatically on first run.
 
-```
-sharp --help
-```
+## Usage
 
-## Using the CLI
+### Web UI (Recommended)
 
-To run prediction:
-
-```
-sharp predict -i /path/to/input/images -o /path/to/output/gaussians
+```bash
+python hdri_to_3d.py
 ```
 
-The model checkpoint will be downloaded automatically on first run and cached locally at `~/.cache/torch/hub/checkpoints/`.
+Opens a web interface at `http://localhost:7860` where you can:
+- Drag & drop your panorama image
+- Select a quality tier
+- Watch progress as it processes
+- Download the resulting PLY file
 
-Alternatively, you can download the model directly:
+### CLI
 
-```
-wget https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt
-```
-
-To use a manually downloaded checkpoint, specify it with the `-c` flag:
-
-```
-sharp predict -i /path/to/input/images -o /path/to/output/gaussians -c sharp_2572gikvuh.pt
+```bash
+python hdri_to_3d.py --cli -i input.hdr -o output.ply -q medium
 ```
 
-The results will be 3D gaussian splats (3DGS) in the output folder. The 3DGS `.ply` files are compatible to various public 3DGS renderers. We follow the OpenCV coordinate convention (x right, y down, z forward). The 3DGS scene center is roughly at (0, 0, +z). When dealing with 3rdparty renderers, please scale and rotate to re-center the scene accordingly.
+**Options:**
 
-### Rendering trajectories (CUDA GPU only)
+| Flag | Description |
+|------|-------------|
+| `--cli` | Run in command-line mode instead of GUI |
+| `-i`, `--input` | Path to input panorama image |
+| `-o`, `--output` | Path for output PLY file |
+| `-q`, `--quality` | Quality tier: `low`, `medium`, `high`, `ultra` (default: `medium`) |
+| `--device` | Compute device: `cpu`, `cuda`, `mps` (auto-detected if omitted) |
 
-Additionally you can render videos with a camera trajectory. While the gaussians prediction works for all CPU, CUDA, and MPS, rendering videos via the `--render` option currently requires a CUDA GPU. The gsplat renderer takes a while to initialize at the first launch.
+### Examples
 
-```
-sharp predict -i /path/to/input/images -o /path/to/output/gaussians --render
+```bash
+# Generate a medium-quality splat from an HDR panorama
+python hdri_to_3d.py --cli -i my_panorama.hdr -o my_world.ply
 
-# Or from the intermediate gaussians:
-sharp render -i /path/to/output/gaussians -o /path/to/output/renderings
-```
+# Ultra quality on GPU
+python hdri_to_3d.py --cli -i scene.exr -o scene_ultra.ply -q ultra --device cuda
 
-## Evaluation
-
-Please refer to the paper for both quantitative and qualitative evaluations.
-Additionally, please check out this [qualitative examples page](https://apple.github.io/ml-sharp/) containing several video comparisons against related work.
-
-## Citation
-
-If you find our work useful, please cite the following paper:
-
-```bibtex
-@inproceedings{Sharp2025:arxiv,
-  title      = {Sharp Monocular View Synthesis in Less Than a Second},
-  author     = {Lars Mescheder and Wei Dong and Shiwei Li and Xuyang Bai and Marcel Santos and Peiyun Hu and Bruno Lecouat and Mingmin Zhen and Ama\"{e}l Delaunoy and Tian Fang and Yanghai Tsin and Stephan R. Richter and Vladlen Koltun},
-  journal    = {arXiv preprint arXiv:2512.10685},
-  year       = {2025},
-  url        = {https://arxiv.org/abs/2512.10685},
-}
+# Quick low-res preview
+python hdri_to_3d.py --cli -i photo.jpg -o preview.ply -q low
 ```
 
-## Acknowledgements
+## Supported Input Formats
 
-Our codebase is built using multiple opensource contributions, please see [ACKNOWLEDGEMENTS](ACKNOWLEDGEMENTS) for more details.
+- **PNG / JPG** — standard images
+- **HDR** — Radiance RGBE (including non-standard 32-bit_rgle flat format)
+- **EXR** — OpenEXR high dynamic range
+
+Input should be a 2:1 aspect ratio equirectangular projection for best results.
+
+## Based On
+
+Built on top of [Apple's SHARP](https://github.com/apple/ml-sharp) (Sharp Monocular View Synthesis).
 
 ## License
 
