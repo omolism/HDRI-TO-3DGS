@@ -164,3 +164,13 @@ cython_debug/
 .DS_STORE
 *.pt
 .aider*
+
+# Output / test files
+3dgs_worlds/
+hdri_input/
+hdri_output/
+hdri_pano_input/
+hdri_pano_output/
+*.ply
+*.hdr
+*.exr

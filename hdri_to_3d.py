@@ -1,0 +1,497 @@
+"""
+HDRI to 3DGS — 360 Equirectangular Panorama to 3D Gaussian Splatting
+
+Pipeline:
+  1. Load equirectangular panorama (PNG/JPG/HDR/EXR)
+  2. Estimate depth using MiDaS monocular depth
+  3. Spherical projection: pixel + depth -> 3D point
+  4. Each point -> Gaussian splat with depth-scaled radius
+  5. Export standard 3DGS PLY
+
+Quality tiers:
+  Low:    ~500K splats
+  Medium: ~2M splats
+  High:   ~4.7M splats
+  Ultra:  ~8.4M splats
+
+Usage:
+  GUI:  python hdri_to_3d.py
+  CLI:  python hdri_to_3d.py --cli -i input.hdr -o output.ply -q medium
+"""
+
+import argparse
+import math
+import os
+import tempfile
+import time
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+
+
+# ============================================================
+# Quality tiers
+# ============================================================
+
+QUALITY_TIERS = {
+    "low":    500_000,
+    "medium": 2_000_000,
+    "high":   4_700_000,
+    "ultra":  8_400_000,
+}
+
+
+# ============================================================
+# Depth estimation
+# ============================================================
+
+def load_midas_model(device, model_type="DPT_Large"):
+    """Load MiDaS depth estimation model from torch hub."""
+    print(f"Loading MiDaS ({model_type}) on {device}...")
+    import ssl
+    ssl._create_default_https_context = ssl._create_unverified_context
+    model = torch.hub.load("intel-isl/MiDaS", model_type, trust_repo=True)
+    model.to(device).eval()
+    transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True)
+    if model_type in ("DPT_Large", "DPT_Hybrid"):
+        transform = transforms.dpt_transform
+    else:
+        transform = transforms.small_transform
+    return model, transform
+
+
+def estimate_depth(image_rgb, model, transform, device):
+    """Estimate relative depth from an RGB image using MiDaS.
+    Returns a depth map (H, W) with higher values = farther.
+    """
+    input_batch = transform(image_rgb).to(device)
+    with torch.no_grad():
+        prediction = model(input_batch)
+        prediction = torch.nn.functional.interpolate(
+            prediction.unsqueeze(1),
+            size=image_rgb.shape[:2],
+            mode="bicubic",
+            align_corners=False,
+        ).squeeze()
+    depth = prediction.cpu().numpy()
+    # MiDaS outputs inverse depth (close = high). Invert for actual depth.
+    depth = depth.max() - depth + 1e-6
+    # Normalize to a reasonable metric range (1 to 50 meters)
+    depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
+    depth = depth * 49.0 + 1.0  # range [1, 50]
+    return depth
+
+
+# ============================================================
+# Spherical projection
+# ============================================================
+
+def equirect_to_3d_points(image_rgb, depth_map, num_splats):
+    """Convert equirectangular panorama + depth -> 3D points.
+
+    For each pixel (x, y) in equirectangular image:
+      theta = (x / W) * 2pi - pi     (longitude: -pi to pi)
+      phi   = (y / H) * pi           (latitude: 0 to pi, top to bottom)
+
+      X = depth * sin(phi) * sin(theta)
+      Y = -depth * cos(phi)
+      Z = depth * sin(phi) * cos(theta)
+    """
+    H, W, _ = image_rgb.shape
+    total_pixels = H * W
+
+    # For high/ultra: supersample if we need more splats than pixels
+    if num_splats > total_pixels:
+        scale_factor = math.sqrt(num_splats / total_pixels)
+        new_H = int(H * scale_factor)
+        new_W = int(W * scale_factor)
+        print(f"  Supersampling: {W}x{H} -> {new_W}x{new_H} (factor {scale_factor:.2f}x)")
+        image_up = cv2.resize(image_rgb, (new_W, new_H), interpolation=cv2.INTER_LANCZOS4)
+        depth_up = cv2.resize(depth_map, (new_W, new_H), interpolation=cv2.INTER_LINEAR)
+        H, W = new_H, new_W
+    else:
+        image_up = image_rgb
+        depth_up = depth_map
+
+    total_pixels = H * W
+
+    # Determine sampling stride
+    if num_splats >= total_pixels:
+        stride = 1
+    else:
+        stride = max(1, int(math.sqrt(total_pixels / num_splats)))
+
+    # Create pixel grid
+    ys = np.arange(0, H, stride)
+    xs = np.arange(0, W, stride)
+    xx, yy = np.meshgrid(xs, ys)
+    xx = xx.flatten()
+    yy = yy.flatten()
+
+    # Subsample to exact target count if we have too many
+    if len(xx) > num_splats:
+        rng = np.random.default_rng(42)
+        indices = rng.choice(len(xx), size=num_splats, replace=False)
+        indices.sort()
+        xx = xx[indices]
+        yy = yy[indices]
+
+    actual_count = len(xx)
+    print(f"  Generating {actual_count:,} splats (target: {num_splats:,}, stride: {stride})")
+
+    # Spherical coordinates
+    theta = (xx.astype(np.float64) / W) * 2 * np.pi - np.pi
+    phi = (yy.astype(np.float64) / H) * np.pi
+
+    # Sample depth and color
+    depths = depth_up[yy, xx].astype(np.float64)
+    colors = image_up[yy, xx].astype(np.float32) / 255.0
+
+    # Spherical -> Cartesian (Y-up coordinate system)
+    X = depths * np.sin(phi) * np.sin(theta)
+    Y = -depths * np.cos(phi)
+    Z = depths * np.sin(phi) * np.cos(theta)
+
+    positions = np.stack([X, Y, Z], axis=-1).astype(np.float32)
+
+    # Scale each splat proportional to depth and angular size
+    base_scale = (2.0 * np.pi / W) * stride
+    scales = (depths * base_scale).astype(np.float32)
+
+    return positions, colors, scales
+
+
+# ============================================================
+# 3DGS PLY export
+# ============================================================
+
+def create_3dgs_ply(positions, colors, scales, output_path):
+    """Fast vectorized PLY export using numpy."""
+    N = len(positions)
+    print(f"  Writing {N:,} Gaussians to {output_path}")
+
+    C0 = 0.28209479177387814
+    sh_dc = (colors - 0.5) / C0
+    sh_rest_count = 45
+
+    # Build header
+    header = f"ply\nformat binary_little_endian 1.0\nelement vertex {N}\n"
+    header += "property float x\nproperty float y\nproperty float z\n"
+    header += "property float nx\nproperty float ny\nproperty float nz\n"
+    header += "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+    for i in range(sh_rest_count):
+        header += f"property float f_rest_{i}\n"
+    header += "property float opacity\n"
+    header += "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+    header += "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+    header += "end_header\n"
+
+    # 3(pos) + 3(norm) + 3(sh_dc) + 45(sh_rest) + 1(opacity) + 3(scale) + 4(rot) = 62
+    num_floats = 3 + 3 + 3 + sh_rest_count + 1 + 3 + 4
+    data = np.zeros((N, num_floats), dtype=np.float32)
+
+    data[:, 0:3] = positions
+    data[:, 6:9] = sh_dc
+    data[:, 9 + sh_rest_count] = 5.0  # opacity (logit)
+    log_scales = np.log(np.maximum(scales, 1e-6))
+    data[:, 9 + sh_rest_count + 1] = log_scales
+    data[:, 9 + sh_rest_count + 2] = log_scales
+    data[:, 9 + sh_rest_count + 3] = log_scales
+    data[:, 9 + sh_rest_count + 4] = 1.0  # rotation w (identity quaternion)
+
+    with open(output_path, "wb") as f:
+        f.write(header.encode("ascii"))
+        f.write(data.tobytes())
+
+    file_size = os.path.getsize(output_path)
+    print(f"  PLY saved: {file_size / 1024 / 1024:.1f} MB")
+
+
+# ============================================================
+# HDR / image loading
+# ============================================================
+
+def load_panorama(path):
+    """Load a panorama image (supports PNG, JPG, HDR, EXR)."""
+    ext = os.path.splitext(path)[1].lower()
+
+    if ext == ".hdr":
+        img = cv2.imread(path, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_ANYCOLOR)
+        if img is None:
+            img = _read_hdr_flat(path)
+        else:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32)
+        img = np.clip(img / max(img.max(), 1.0) * 255.0, 0, 255).astype(np.uint8)
+        return img
+    elif ext == ".exr":
+        img = cv2.imread(path, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_ANYCOLOR)
+        if img is not None:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32)
+            img = np.clip(img / max(img.max(), 1.0) * 255.0, 0, 255).astype(np.uint8)
+            return img
+    # Standard image
+    img = np.array(Image.open(path).convert("RGB"))
+    return img
+
+
+def _read_hdr_flat(filepath):
+    """Manual RGBE reader for non-standard HDR files (32-bit_rgle format)."""
+    with open(filepath, "rb") as f:
+        while True:
+            line = f.readline().decode("ascii", errors="ignore").strip()
+            if line == "":
+                break
+        res_line = f.readline().decode("ascii").strip()
+        parts = res_line.split()
+        height, width = int(parts[1]), int(parts[3])
+        raw = np.frombuffer(f.read(width * height * 4), dtype=np.uint8).reshape(height, width, 4)
+        r, g, b, e = raw[:, :, 0], raw[:, :, 1], raw[:, :, 2], raw[:, :, 3]
+        mask = e > 0
+        scale = np.where(mask, np.ldexp(1.0, e.astype(np.int32) - 128 - 8), 0).astype(np.float32)
+        img = np.zeros((height, width, 3), dtype=np.float32)
+        img[:, :, 0] = r * scale
+        img[:, :, 1] = g * scale
+        img[:, :, 2] = b * scale
+        return img
+
+
+# ============================================================
+# Main pipeline
+# ============================================================
+
+def hdri_to_3dgs(input_path, output_path, quality="medium", device=None, progress_cb=None):
+    """Full pipeline: equirectangular 360 panorama -> 3DGS PLY world."""
+    def _progress(frac, desc):
+        print(desc)
+        if progress_cb is not None:
+            progress_cb(frac, desc)
+
+    t0 = time.time()
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Device: {device}")
+
+    num_splats = QUALITY_TIERS.get(quality, 2_000_000)
+    print(f"Quality: {quality} ({num_splats:,} target splats)")
+
+    # 1. Load panorama
+    _progress(0.05, "[1/4] Loading panorama...")
+    image_rgb = load_panorama(input_path)
+    print(f"  Image size: {image_rgb.shape[1]}x{image_rgb.shape[0]}")
+
+    # 2. Estimate depth
+    _progress(0.15, "[2/4] Loading depth model...")
+    model, transform = load_midas_model(device)
+    _progress(0.30, "[2/4] Estimating 360 depth...")
+    depth_map = estimate_depth(image_rgb, model, transform, device)
+    print(f"  Depth range: [{depth_map.min():.2f}, {depth_map.max():.2f}]")
+
+    # 3. Spherical projection -> 3D points + Gaussians
+    _progress(0.60, "[3/4] Spherical projection -> Gaussian splats...")
+    positions, colors, scales = equirect_to_3d_points(image_rgb, depth_map, num_splats)
+
+    # 4. Export PLY
+    _progress(0.85, "[4/4] Exporting 3DGS PLY...")
+    os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else ".", exist_ok=True)
+    create_3dgs_ply(positions, colors, scales, output_path)
+
+    elapsed = time.time() - t0
+    _progress(1.0, f"Done in {elapsed:.1f}s")
+    print(f"Output: {output_path}")
+    return output_path
+
+
+# ============================================================
+# Gradio web UI
+# ============================================================
+
+QUALITY_LABELS = {
+    "Low (~500K splats)": "low",
+    "Medium (~2M splats)": "medium",
+    "High (~4.7M splats)": "high",
+    "Ultra (~8.4M splats)": "ultra",
+}
+
+QUALITY_INFO = {
+    "Low (~500K splats)": "Fast preview, ~2s. Good for quick checks.",
+    "Medium (~2M splats)": "Balanced quality/speed, ~5s. Recommended.",
+    "High (~4.7M splats)": "High detail, ~10s. Good for final output.",
+    "Ultra (~8.4M splats)": "Maximum detail, ~20s. Best quality.",
+}
+
+
+def _preview_upload(input_file):
+    """Show a preview of the uploaded panorama and its resolution."""
+    if input_file is None:
+        return None, ""
+    try:
+        img = load_panorama(input_file)
+        h, w = img.shape[:2]
+        ext = os.path.splitext(input_file)[1].upper().lstrip(".")
+        ratio = w / h if h > 0 else 0
+        is_equirect = 1.8 < ratio < 2.2
+        tag = "equirectangular 360" if is_equirect else f"aspect {ratio:.1f}:1"
+        info = f"{w} x {h} px  |  {ext}  |  {tag}"
+        if w > 1024:
+            scale = 1024 / w
+            img = cv2.resize(img, (1024, int(h * scale)), interpolation=cv2.INTER_AREA)
+        return img, info
+    except Exception as e:
+        return None, f"Could not load: {e}"
+
+
+def _update_quality_info(quality_label):
+    """Return info text for the selected quality tier."""
+    return QUALITY_INFO.get(quality_label, "")
+
+
+def _build_gui():
+    """Build and return the Gradio Blocks app."""
+    import gradio as gr
+
+    CSS = """
+    .main-title { text-align: center; margin-bottom: 0; }
+    .subtitle { text-align: center; color: #6b7280; margin-top: 0; font-size: 0.95em; }
+    .quality-info { color: #6b7280; font-style: italic; font-size: 0.9em; min-height: 1.5em; }
+    .generate-btn { min-height: 50px !important; font-size: 1.1em !important; }
+    .download-area {
+        border: 3px solid #10b981 !important;
+        border-radius: 12px !important;
+        padding: 16px !important;
+        background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%) !important;
+    }
+    .download-area .label-wrap { font-size: 1.1em !important; font-weight: 700 !important; }
+    .download-btn {
+        min-height: 48px !important;
+        font-size: 1.1em !important;
+        background: #10b981 !important;
+        color: white !important;
+        border: none !important;
+    }
+    .download-btn:hover { background: #059669 !important; }
+    footer { display: none !important; }
+    """
+
+    def generate(input_file, quality_label, progress=gr.Progress(track_tqdm=False)):
+        if input_file is None:
+            raise gr.Error("Please upload a panorama image first.")
+
+        quality = QUALITY_LABELS[quality_label]
+        num_splats = QUALITY_TIERS[quality]
+        basename = os.path.splitext(os.path.basename(input_file))[0]
+
+        tmp_dir = tempfile.mkdtemp(prefix="hdri_to_3dgs_")
+        output_path = os.path.join(tmp_dir, f"{basename}_{quality}.ply")
+
+        def progress_cb(frac, desc):
+            progress(frac, desc=desc)
+
+        t0 = time.time()
+        hdri_to_3dgs(input_file, output_path, quality=quality, progress_cb=progress_cb)
+        elapsed = time.time() - t0
+
+        file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
+        status = (
+            f"Generated {num_splats:,} splats ({quality}) in {elapsed:.1f}s\n"
+            f"File: {os.path.basename(output_path)} ({file_size_mb:.1f} MB)"
+        )
+        return output_path, status, gr.update(value=output_path, visible=True)
+
+    with gr.Blocks(title="HDRI to 3DGS") as demo:
+        gr.Markdown("# HDRI to 3DGS", elem_classes=["main-title"])
+        gr.Markdown(
+            "Convert a 360° equirectangular panorama into a 3D Gaussian Splat world.\n"
+            "Upload your panorama, pick a quality level, and download the PLY.",
+            elem_classes=["subtitle"],
+        )
+
+        with gr.Row(equal_height=False):
+            with gr.Column(scale=1):
+                gr.Markdown("### Input")
+                file_input = gr.File(
+                    label="Drop your panorama here",
+                    file_types=[".png", ".jpg", ".jpeg", ".hdr", ".exr"],
+                )
+                preview_img = gr.Image(
+                    label="Preview", interactive=False, height=200, visible=False
+                )
+                file_info = gr.Markdown("", elem_classes=["quality-info"])
+
+                gr.Markdown("### Settings")
+                quality_input = gr.Radio(
+                    choices=list(QUALITY_LABELS.keys()),
+                    value="Medium (~2M splats)",
+                    label="Quality",
+                )
+                quality_info = gr.Markdown(
+                    QUALITY_INFO["Medium (~2M splats)"], elem_classes=["quality-info"]
+                )
+                generate_btn = gr.Button(
+                    "Generate 3DGS", variant="primary", size="lg", elem_classes=["generate-btn"]
+                )
+
+            with gr.Column(scale=1):
+                gr.Markdown("### Output")
+                status_text = gr.Textbox(label="Status", interactive=False, lines=3)
+                with gr.Group(elem_classes=["download-area"]):
+                    output_file = gr.File(label="Download PLY", interactive=False)
+                    download_btn = gr.DownloadButton(
+                        "Download PLY File", visible=False,
+                        variant="primary", size="lg", elem_classes=["download-btn"],
+                    )
+
+        file_input.change(
+            fn=_preview_upload,
+            inputs=[file_input],
+            outputs=[preview_img, file_info],
+        ).then(
+            fn=lambda img: gr.update(visible=img is not None),
+            inputs=[preview_img],
+            outputs=[preview_img],
+        )
+
+        quality_input.change(
+            fn=_update_quality_info,
+            inputs=[quality_input],
+            outputs=[quality_info],
+        )
+
+        generate_btn.click(
+            fn=generate,
+            inputs=[file_input, quality_input],
+            outputs=[output_file, status_text, download_btn],
+        )
+
+    return demo, CSS
+
+
+# ============================================================
+# Entry point
+# ============================================================
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="HDRI to 3DGS — 360 Equirectangular Panorama to 3D Gaussian Splatting"
+    )
+    parser.add_argument("--cli", action="store_true", help="Run in CLI mode instead of GUI")
+    parser.add_argument("-i", "--input", help="Input panorama image path (CLI mode)")
+    parser.add_argument("-o", "--output", help="Output PLY file path (CLI mode)")
+    parser.add_argument(
+        "-q", "--quality",
+        choices=["low", "medium", "high", "ultra"],
+        default="medium",
+        help="Quality tier (default: medium)",
+    )
+    parser.add_argument("--device", default=None, help="Device: cpu, cuda, mps")
+    args = parser.parse_args()
+
+    if args.cli:
+        if not args.input or not args.output:
+            parser.error("CLI mode requires -i and -o")
+        hdri_to_3dgs(args.input, args.output, args.quality, args.device)
+    else:
+        demo, css = _build_gui()
+        demo.launch(server_name="0.0.0.0", server_port=7860, theme="soft", css=css)
